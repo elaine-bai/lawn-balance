@@ -1,0 +1,79 @@
+[
+  {
+    "id": "cool",
+    "commonName": "Cool-season mix (Kentucky bluegrass)",
+    "scientificName": "Poa pratensis",
+    "usdaSymbol": "POPR",
+    "hydrozone": "High / Cool-season turf",
+    "kl": 0.8,
+    "seasonType": "cool",
+    "activeMonths": [4, 5, 6, 7, 8, 9, 10, 11],
+    "minSoilTempF": 50
+  },
+  {
+    "id": "ryegrass",
+    "commonName": "Perennial ryegrass",
+    "scientificName": "Lolium perenne",
+    "usdaSymbol": "LOPE",
+    "hydrozone": "High / Cool-season turf",
+    "kl": 0.8,
+    "seasonType": "cool",
+    "activeMonths": [4, 5, 6, 7, 8, 9, 10, 11],
+    "minSoilTempF": 50
+  },
+  {
+    "id": "tall-fescue",
+    "commonName": "Tall fescue (turf-type)",
+    "scientificName": "Schedonorus arundinaceus",
+    "usdaSymbol": "SCAR7",
+    "hydrozone": "Moderate / Cool-season turf",
+    "kl": 0.7,
+    "seasonType": "cool",
+    "activeMonths": [4, 5, 6, 7, 8, 9, 10, 11],
+    "minSoilTempF": 50
+  },
+  {
+    "id": "fescue",
+    "commonName": "Fine fescue, low-input",
+    "scientificName": "Festuca rubra",
+    "usdaSymbol": "FERU2",
+    "hydrozone": "Low-input turf",
+    "kl": 0.5,
+    "seasonType": "cool",
+    "activeMonths": [4, 5, 6, 7, 8, 9, 10, 11],
+    "minSoilTempF": 48
+  },
+  {
+    "id": "warm",
+    "commonName": "Warm-season (Zoysiagrass)",
+    "scientificName": "Zoysia japonica",
+    "usdaSymbol": "ZOJA",
+    "hydrozone": "Warm-season turf",
+    "kl": 0.6,
+    "seasonType": "warm",
+    "activeMonths": [5, 6, 7, 8, 9],
+    "minSoilTempF": 65
+  },
+  {
+    "id": "bermuda",
+    "commonName": "Bermudagrass",
+    "scientificName": "Cynodon dactylon",
+    "usdaSymbol": "CYDA",
+    "hydrozone": "Warm-season turf",
+    "kl": 0.6,
+    "seasonType": "warm",
+    "activeMonths": [5, 6, 7, 8, 9],
+    "minSoilTempF": 65
+  },
+  {
+    "id": "native-meadow",
+    "commonName": "Native Northeast meadow / clover lawn",
+    "scientificName": "Trifolium repens / Festuca spp.",
+    "usdaSymbol": "TRRE3",
+    "hydrozone": "Low water (EPA WaterSense)",
+    "kl": 0.3,
+    "seasonType": "cool",
+    "activeMonths": [4, 5, 6, 7, 8, 9, 10],
+    "minSoilTempF": 48
+  }
+]

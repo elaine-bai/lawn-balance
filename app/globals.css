@@ -1,0 +1,34 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+:root {
+  --font-figtree: "Figtree", system-ui, sans-serif;
+  --font-sora: "Sora", system-ui, sans-serif;
+}
+
+@theme inline {
+  --font-sans: var(--font-figtree);
+  --font-display: var(--font-sora);
+}
+
+@layer base {
+  body {
+    margin: 0;
+    background: #EEF4F2;
+    color: #0F2A33;
+    font-family: var(--font-figtree);
+  }
+
+  a {
+    color: #157A41;
+  }
+
+  a:hover {
+    color: #0E5A2F;
+  }
+
+  input,
+  select {
+    font: inherit;
+  }
+}
