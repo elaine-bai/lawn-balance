@@ -194,4 +194,26 @@ describe("lib/decision — 5-check coupling rule & next eligible date", () => {
     expect(res.checks.find((c) => c.id === "legal")?.label).toBe("State law*");
     expect(res.checks.find((c) => c.id === "legal")?.pass).toBe(true);
   });
+
+  it("plans dates past the forecast without using today's weather", () => {
+    const plan = (dateIso: string) =>
+      evaluateFertilizerDecision({
+        dateIso,
+        isFutureDate: true,
+        stateCode: "NY",
+        grass: "cool",
+        currentStorageInches: 0.66,
+        top2InSaturated: false,
+        forecastDays: [],
+        appliedAnnualNLbPer1000SqFt: 0,
+      });
+
+    const may = plan("2027-05-20");
+    expect(may.verdict).toBe("Plan for May 20");
+    expect(may.checks.find((c) => c.id === "growing")?.pass).toBe(true);
+    expect(may.checks.find((c) => c.id === "forecast")?.status).toBe("Later");
+    expect(may.checks.find((c) => c.id === "soil")?.status).toBe("Later");
+
+    expect(plan("2027-01-10").verdict).toBe("Wait until Apr 1");
+  });
 });

@@ -14,10 +14,20 @@ import { logRecommendationQuery } from "@/lib/logger";
 import { fetchNwsForecast, type NwsForecastSummary } from "@/lib/nws";
 import { getPlantSpecies } from "@/lib/plants";
 import { DEMO_SCENARIOS, scenarioToForecastDays, type ScenarioId } from "@/lib/scenarios";
-import { computeSoilWaterBalance, DEFAULT_WHC_INCHES, simulateSoilDay } from "@/lib/soil";
+import {
+  calcIrrigationNeed,
+  computeSoilWaterBalance,
+  DEFAULT_WHC_INCHES,
+  simulateSoilDay,
+} from "@/lib/soil";
 import { fetchSsurgoWhc, type SsurgoSoilLookup } from "@/lib/ssurgo";
 import { getStateRule } from "@/lib/state-rules";
-import { fetchWeatherByZip, fetchWeatherForLocation, geocodeZip } from "@/lib/weather";
+import {
+  fetchWeatherByZip,
+  fetchWeatherForLocation,
+  geocodeZip,
+  sumWaterDemand,
+} from "@/lib/weather";
 
 export const dynamic = "force-dynamic";
 
@@ -68,6 +78,14 @@ export async function POST(request: Request) {
     const containerAreaCm2 = clampNum(body.containerAreaCm2, 1000, 10, 500000);
     const kl = plant.kl;
 
+    const hasParcelCoords =
+      typeof body.lat === "number" &&
+      typeof body.lon === "number" &&
+      Number.isFinite(body.lat) &&
+      Number.isFinite(body.lon);
+
+    // How the date relates to the weather data: today, inside the 7-day forecast, or past it
+    let horizon: "today" | "forecast" | "beyond" = "today";
     let dateIso: string;
     let dateLabel: string;
     let locationLabel: string;
@@ -95,12 +113,6 @@ export async function POST(request: Request) {
     let nws: NwsForecastSummary | null = null;
 
     if (mode === "live") {
-      const hasParcelCoords =
-        typeof body.lat === "number" &&
-        typeof body.lon === "number" &&
-        Number.isFinite(body.lat) &&
-        Number.isFinite(body.lon);
-
       const weather = hasParcelCoords
         ? await fetchWeatherForLocation({
             zip,
@@ -129,7 +141,8 @@ export async function POST(request: Request) {
       locationLabel = hasParcelCoords
         ? `Mapped parcel (${coords.lat.toFixed(4)}, ${coords.lon.toFixed(4)})`
         : `${weather.location.city}, ${weather.location.stateCode} (${weather.location.zip})`;
-      if (!body.stateCode && !hasParcelCoords) {
+      // The ZIP decides the state, so weather and law can't disagree
+      if (!hasParcelCoords) {
         stateCode = weather.location.stateCode;
       }
       weeklyEtoInches = weather.weeklyEtoInches;
@@ -153,11 +166,12 @@ export async function POST(request: Request) {
         typeof body.plannedDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.plannedDate)
           ? body.plannedDate
           : null;
-      if (plannedRaw && plannedRaw !== weather.todayDate) {
+      if (plannedRaw && plannedRaw > weather.todayDate) {
         const idx = weather.forecastDays.findIndex((d) => d.date === plannedRaw);
         dateIso = plannedRaw;
         dateLabel = `Planned · ${formatShortDate(plannedRaw)}`;
         if (idx > 0) {
+          horizon = "forecast";
           // Simulate soil bucket forward to the planned forecast day
           let simStor = soil.currentStorageInches;
           let sat = soil.top2InSaturated;
@@ -172,8 +186,16 @@ export async function POST(request: Request) {
           const rain72h = forecastDays.slice(0, 3).reduce((s, d) => s + d.precipInches, 0);
           projectedStorage72hInches = currentStorageInches + rain72h;
           rolling5dSoilTempF = weather.forecastDays[idx]?.soilTemp6cmF ?? rolling5dSoilTempF;
+          const demand = sumWaterDemand(forecastDays);
+          weeklyEtoInches = demand.etoInches;
+          weeklyEffectiveRainInches = demand.effectiveRainInches;
         } else {
-          // Beyond 7-day forecast: use neutral baseline soil state and clear stale soil temp
+          // Beyond the forecast: neutral soil baseline, and drop today's weather entirely
+          horizon = "beyond";
+          forecastDays = [];
+          weeklyEtoInches = 0;
+          weeklyEffectiveRainInches = 0;
+          nws = null;
           currentStorageInches = Number((whcInches * 0.55).toFixed(2));
           projectedStorage72hInches = currentStorageInches;
           top2InSaturated = false;
@@ -187,6 +209,7 @@ export async function POST(request: Request) {
     } else {
       const geo = await geocodeZip(zip).catch(() => null);
       if (geo) coords = { lat: geo.lat, lon: geo.lon };
+      if (geo && !hasParcelCoords) stateCode = geo.stateCode;
       const sc = DEMO_SCENARIOS[mode];
       dateIso = sc.dateIso;
       dateLabel = sc.label;
@@ -210,14 +233,21 @@ export async function POST(request: Request) {
 
     const etlInches = calcETL(weeklyEtoInches, kl);
     const deficitInches = calcDeficit(etlInches, weeklyEffectiveRainInches);
-    const volumeGallons = calcVolumeGallons(deficitInches, areaSqFt);
-    const runTimeMin = calcRunTimeMin(deficitInches, precipRateInPerHr, efficiency);
+    const needInches = calcIrrigationNeed({
+      deficitInches,
+      storageInches: currentStorageInches,
+      whcInches,
+      top2InSaturated,
+    });
+    const volumeGallons = calcVolumeGallons(needInches, areaSqFt);
+    const runTimeMin = calcRunTimeMin(needInches, precipRateInPerHr, efficiency);
     const irrigation = {
       kl,
       etoInches: weeklyEtoInches,
       effectiveRainInches: weeklyEffectiveRainInches,
       etlInches,
       deficitInches,
+      needInches,
       volumeGallons,
       runTimeMin,
     };
@@ -239,6 +269,7 @@ export async function POST(request: Request) {
 
     const decision = evaluateFertilizerDecision({
       dateIso,
+      isFutureDate: horizon !== "today",
       stateCode,
       grass: plant.id,
       currentStorageInches,
@@ -304,6 +335,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       mode,
+      horizon,
       dateIso,
       dateLabel,
       month: new Date(`${dateIso}T12:00:00Z`).getUTCMonth() + 1,

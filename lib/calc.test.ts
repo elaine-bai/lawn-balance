@@ -5,6 +5,7 @@ import {
   calcContainerWaterMl,
   calcDeficit,
   calcETL,
+  calcFeedingCounts,
   calcFertilizerSummary,
   calcIrrigationSummary,
   calcNitrogenLb,
@@ -85,5 +86,13 @@ describe("lib/calc — fertilizer formulas", () => {
     const res = calcFertilizerSummary({ areaSqFt: 5000, percentN: 24 });
     expect(res.nitrogenLb).toBeCloseTo(3.0, 5);
     expect(res.productMassLb).toBeCloseTo(12.5, 5);
+  });
+
+  it("expresses the yearly N budget as whole feedings", () => {
+    expect(calcFeedingCounts(0, 1.8, 0.6)).toEqual({ used: 0, allowed: 3, over: false });
+    expect(calcFeedingCounts(0.6 + 0.6 + 0.6, 1.8, 0.6)).toEqual({ used: 3, allowed: 3, over: false });
+    expect(calcFeedingCounts(2.4, 1.8, 0.6)).toEqual({ used: 3, allowed: 3, over: true });
+    // NJ: 3.2 lb cap at 0.7 lb per feeding allows 4 full feedings; partial use rounds up
+    expect(calcFeedingCounts(0.8, 3.2, 0.7)).toEqual({ used: 2, allowed: 4, over: false });
   });
 });

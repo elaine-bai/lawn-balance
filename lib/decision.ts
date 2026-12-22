@@ -11,7 +11,7 @@ export interface DecisionCheck {
   id: CheckId;
   label: string;
   pass: boolean;
-  status: "OK" | "Hold";
+  status: "OK" | "Hold" | "Later"; // Later = date is past the weather forecast
   detail: string;
 }
 
@@ -81,12 +81,13 @@ export function isTurfActive(
 
 export interface EvaluateDecisionInput {
   dateIso: string; // YYYY-MM-DD
+  isFutureDate?: boolean; // dateIso is a planned date rather than today
   stateCode: string;
   grass: GrassType | string;
   currentStorageInches: number;
   whcInches?: number;
   top2InSaturated: boolean;
-  forecastDays: DailyWeather[]; // index 0 = today
+  forecastDays: DailyWeather[]; // index 0 = dateIso; empty when dateIso is past the forecast
   appliedAnnualNLbPer1000SqFt: number;
   turfActiveOverride?: boolean;
   rolling5dSoilTempF?: number;
@@ -133,8 +134,11 @@ export function evaluateFertilizerDecision(input: EvaluateDecisionInput): Decisi
     input.turfActiveOverride !== undefined
       ? input.turfActiveOverride
       : isTurfActive(startDate, input.grass, todayWeather?.tempMeanF, soilTemp);
-  const forecastPass = projected72h <= whcInches + 1e-6;
-  const soilPass = !input.top2InSaturated;
+  // With no weather for the date, soil and rain can't be judged yet
+  const beyondForecast = input.forecastDays.length === 0;
+  const forecastPass = beyondForecast || projected72h <= whcInches + 1e-6;
+  const forecastPartial = forecastPass && input.forecastDays.length < 3;
+  const soilPass = beyondForecast || !input.top2InSaturated;
   const nCapPass = appliedAnnualN + ratePerAppN <= annualCapN + 1e-4;
 
   let legalDetail: string;
@@ -175,8 +179,10 @@ export function evaluateFertilizerDecision(input: EvaluateDecisionInput): Decisi
       id: "forecast",
       label: "Forecast",
       pass: forecastPass,
-      status: forecastPass ? "OK" : "Hold",
-      detail: forecastPass
+      status: forecastPartial ? "Later" : forecastPass ? "OK" : "Hold",
+      detail: forecastPartial
+        ? "Too far ahead for a full 72h rain forecast. Check again closer to the date."
+        : forecastPass
         ? `72h projected root-zone water (${Math.round((projected72h / whcInches) * 100)}%) stays within WHC.`
         : `72h rain pushes root zone to ${Math.round((projected72h / whcInches) * 100)}% of WHC (>100% causes drainage).`,
     },
@@ -184,8 +190,10 @@ export function evaluateFertilizerDecision(input: EvaluateDecisionInput): Decisi
       id: "soil",
       label: "Soil",
       pass: soilPass,
-      status: soilPass ? "OK" : "Hold",
-      detail: soilPass
+      status: beyondForecast ? "Later" : soilPass ? "OK" : "Hold",
+      detail: beyondForecast
+        ? "Too far ahead to know soil moisture. Check again closer to the date."
+        : soilPass
         ? "Top 2 inches are not saturated."
         : "Top 2 inches are saturated from recent water input.",
     },
@@ -206,7 +214,11 @@ export function evaluateFertilizerDecision(input: EvaluateDecisionInput): Decisi
   if (canApplyToday) {
     return {
       canApplyToday: true,
-      verdict: "Apply today",
+      verdict: !input.isFutureDate
+        ? "Apply today"
+        : checks.some((c) => c.status === "Later")
+          ? `Plan for ${formatShortDate(input.dateIso)}`
+          : `Apply ${formatShortDate(input.dateIso)}`,
       nextEligibleDate: input.dateIso,
       nextEligibleLabel: formatShortDate(input.dateIso),
       advisedStop,

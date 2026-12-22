@@ -2,15 +2,18 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import FeedingLog, { type LoggedApplication } from "./FeedingLog";
 import FertilizerPicker from "./FertilizerPicker";
 import GrassPicker from "./GrassPicker";
-import type { CheckId, DecisionResult } from "@/lib/decision";
+import { calcFeedingCounts } from "@/lib/calc";
+import { formatShortDate, type CheckId, type DecisionResult } from "@/lib/decision";
 import type { FertilizerProduct } from "@/lib/fertilizer-catalog";
-import type { LatLon } from "@/lib/geometry";
+import { calcPolygonCentroid, type LatLon } from "@/lib/geometry";
+import type { YardShapeChange } from "./LawnMapCard";
 import type { PlantSpecies } from "@/lib/plants";
 import type { ScenarioId } from "@/lib/scenarios";
-import { listStateRules, type StateRule } from "@/lib/state-rules";
+import { getStateRule, listStateRules, type StateRule } from "@/lib/state-rules";
 
 const LawnMapCard = dynamic(() => import("./LawnMapCard"), {
   ssr: false,
@@ -23,6 +26,7 @@ const LawnMapCard = dynamic(() => import("./LawnMapCard"), {
 
 interface RecommendResponse {
   mode: ScenarioId;
+  horizon: "today" | "forecast" | "beyond";
   dateIso: string;
   dateLabel: string;
   month: number;
@@ -49,6 +53,7 @@ interface RecommendResponse {
     effectiveRainInches: number;
     etlInches: number;
     deficitInches: number;
+    needInches: number;
     volumeGallons: number;
     runTimeMin: number;
   };
@@ -108,8 +113,29 @@ function getLocalTodayIso(): string {
   return `${y}-${m}-${d}`;
 }
 
-const STATE_RULES = listStateRules();
-const SUPPORTED_STATE_CODES = new Set(STATE_RULES.map((r) => r.code));
+const SUPPORTED_STATE_CODES = new Set(listStateRules().map((r) => r.code));
+
+/** Unlisted or unknown states become "OT" (rules pending), never another state's law. */
+function toRuleCode(stateCode?: string): string {
+  return stateCode && SUPPORTED_STATE_CODES.has(stateCode) ? stateCode : "OT";
+}
+
+function isFar(a: LatLon, b: LatLon): boolean {
+  return Math.abs(a.lat - b.lat) > 0.01 || Math.abs(a.lon - b.lon) > 0.01;
+}
+
+async function reverseGeocode(coords: LatLon): Promise<{ zip?: string; stateCode?: string }> {
+  try {
+    const res = await fetch(
+      `/api/geocode?reverse=1&lat=${coords.lat.toFixed(6)}&lon=${coords.lon.toFixed(6)}`
+    );
+    if (!res.ok) return {};
+    const json = (await res.json()) as { location?: { zip?: string; stateCode?: string } };
+    return { zip: json.location?.zip, stateCode: json.location?.stateCode };
+  } catch {
+    return {};
+  }
+}
 
 interface LawnZone {
   id: string;
@@ -119,6 +145,8 @@ interface LawnZone {
   precipRate: string;
   efficiency: string;
   parcelCoords: LatLon | null;
+  points: LatLon[];
+  isEstimate: boolean;
 }
 
 const DEFAULT_ZONES: LawnZone[] = [
@@ -130,18 +158,13 @@ const DEFAULT_ZONES: LawnZone[] = [
     precipRate: "1.5",
     efficiency: "0.7",
     parcelCoords: null,
+    points: [],
+    isEstimate: true,
   },
 ];
 
 const ZONES_STORAGE_KEY = "lawnbalance.zones.v1";
 const LOC_STORAGE_KEY = "lawnbalance.location.v1";
-
-interface LoggedApplication {
-  id: string;
-  dateIso: string;
-  rateLbPer1000SqFt: number;
-  productMassLb: number;
-}
 
 const APPS_STORAGE_KEY = "lawnbalance.applications.v1";
 
@@ -164,17 +187,19 @@ export default function LawnBalanceApp() {
   const [plannedDate, setPlannedDate] = useState<string>(() => getLocalTodayIso());
   const [unitMode, setUnitMode] = useState<"lawn" | "container">("lawn");
   const [zip, setZip] = useState("11743");
+  const [zipDraft, setZipDraft] = useState<string | null>(null);
   const [zones, setZones] = useState<LawnZone[]>(DEFAULT_ZONES);
   const [activeZoneId, setActiveZoneId] = useState<string>(DEFAULT_ZONES[0].id);
-  const [parcelCoords, setParcelCoords] = useState<LatLon | null>(null);
-  const [locating, setLocating] = useState(false);
+  const [locationCoords, setLocationCoords] = useState<LatLon | null>(null);
+
+  const activeZone = zones.find((z) => z.id === activeZoneId) ?? zones[0];
+  const { grass, areaSqFt, precipRate, efficiency } = activeZone;
+  const parcelCoords = activeZone.parcelCoords ?? locationCoords;
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [selectedCheckId, setSelectedCheckId] = useState<CheckId | null>(null);
   const [showWaterDetail, setShowWaterDetail] = useState(false);
 
-  const [grass, setGrass] = useState("cool");
-  const [areaSqFt, setAreaSqFt] = useState("5000");
   const [containerCm2, setContainerCm2] = useState("1000");
 
   const [productId, setProductId] = useState("lesco-24-0-11");
@@ -183,8 +208,6 @@ export default function LawnBalanceApp() {
   const [slowReleasePct, setSlowReleasePct] = useState("50");
   const [hasSoilTestPNeed, setHasSoilTestPNeed] = useState(false);
 
-  const [precipRate, setPrecipRate] = useState("1.5");
-  const [efficiency, setEfficiency] = useState("0.7");
   const [stateCode, setStateCode] = useState("NY");
   const [applications, setApplications] = useState<LoggedApplication[]>([]);
 
@@ -196,50 +219,20 @@ export default function LawnBalanceApp() {
     }
   };
 
-  const requestCurrentLocation = useCallback((silentOnDeny: boolean) => {
+  const requestCurrentLocation = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.geolocation) return;
-    setLocating(true);
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const coords = { lat: pos.coords.latitude, lon: pos.coords.longitude };
-        setParcelCoords(coords);
-        let resolvedZip = "";
-        let resolvedState = "";
-        try {
-          const res = await fetch(
-            `/api/geocode?reverse=1&lat=${coords.lat.toFixed(6)}&lon=${coords.lon.toFixed(6)}`
-          );
-          if (res.ok) {
-            const json = (await res.json()) as {
-              location?: { zip?: string; stateCode?: string };
-            };
-            if (json.location?.zip) {
-              resolvedZip = json.location.zip;
-              setZip(resolvedZip);
-            }
-            if (json.location?.stateCode && SUPPORTED_STATE_CODES.has(json.location.stateCode)) {
-              resolvedState = json.location.stateCode;
-              setStateCode(resolvedState);
-            }
-          }
-        } catch {
-          // Coords still work directly
-        } finally {
-          setLocating(false);
-          if (resolvedZip || resolvedState) {
-            saveSavedLocation({
-              zip: resolvedZip || "11743",
-              stateCode: resolvedState || "NY",
-              coords,
-            });
-          }
-        }
+        const found = await reverseGeocode(coords);
+        const nextState = toRuleCode(found.stateCode);
+        setLocationCoords(coords);
+        setStateCode(nextState);
+        if (found.zip) setZip(found.zip);
+        if (found.zip) saveSavedLocation({ zip: found.zip, stateCode: nextState, coords });
       },
       () => {
-        setLocating(false);
-        if (!silentOnDeny) {
-          setError("Location permission denied — enter your ZIP or search on the map below.");
-        }
+        // Denied or unavailable: the address search and ZIP still work
       },
       { enableHighAccuracy: false, timeout: 7000 }
     );
@@ -256,16 +249,12 @@ export default function LawnBalanceApp() {
       }
       const rawZones = window.localStorage.getItem(ZONES_STORAGE_KEY);
       if (rawZones) {
-        const parsedZones = JSON.parse(rawZones) as LawnZone[];
+        const parsedZones = JSON.parse(rawZones) as Array<Partial<LawnZone>>;
         if (Array.isArray(parsedZones) && parsedZones.length > 0) {
-          setZones(parsedZones);
-          const first = parsedZones[0];
-          setActiveZoneId(first.id);
-          setGrass(first.grass);
-          setAreaSqFt(first.areaSqFt);
-          setPrecipRate(first.precipRate);
-          setEfficiency(first.efficiency);
-          setParcelCoords(first.parcelCoords ?? null);
+          // Fill in fields that older saved yards don't have
+          const loaded = parsedZones.map((z) => ({ ...DEFAULT_ZONES[0], ...z }));
+          setZones(loaded);
+          setActiveZoneId(loaded[0].id);
         }
       }
       const rawLoc = window.localStorage.getItem(LOC_STORAGE_KEY);
@@ -283,8 +272,13 @@ export default function LawnBalanceApp() {
           setStateCode(parsedLoc.stateCode);
         }
         if (parsedLoc.coords) {
-          setParcelCoords(parsedLoc.coords);
+          const savedCoords = parsedLoc.coords;
+          setLocationCoords(savedCoords);
           hasSavedLoc = true;
+          // Older saves could pair a location with a hand-picked state; trust the location
+          void reverseGeocode(savedCoords).then((found) => {
+            if (found.stateCode) setStateCode(toRuleCode(found.stateCode));
+          });
         }
       }
     } catch {
@@ -292,64 +286,108 @@ export default function LawnBalanceApp() {
     }
 
     if (!hasSavedLoc) {
-      requestCurrentLocation(true);
+      requestCurrentLocation();
     }
   }, [requestCurrentLocation]);
 
-  const persistZones = (next: LawnZone[]) => {
-    setZones(next);
-    try {
-      window.localStorage.setItem(ZONES_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore storage write errors
-    }
+  const updateZones = (fn: (prev: LawnZone[]) => LawnZone[]) => {
+    setZones((prev) => {
+      const next = fn(prev);
+      try {
+        window.localStorage.setItem(ZONES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
   };
 
-  const updateActiveZone = (patch: Partial<LawnZone>) => {
-    persistZones(zones.map((z) => (z.id === activeZoneId ? { ...z, ...patch } : z)));
-  };
+  const updateZone = (id: string, patch: Partial<LawnZone>) =>
+    updateZones((prev) => prev.map((z) => (z.id === id ? { ...z, ...patch } : z)));
 
-  const handleSelectZone = (zone: LawnZone) => {
-    setActiveZoneId(zone.id);
-    setGrass(zone.grass);
-    setAreaSqFt(zone.areaSqFt);
-    setPrecipRate(zone.precipRate);
-    setEfficiency(zone.efficiency);
-    setParcelCoords(zone.parcelCoords ?? null);
-  };
+  const updateActiveZone = (patch: Partial<LawnZone>) => updateZone(activeZone.id, patch);
 
-  const handleAddZone = () => {
-    const presetNames = ["Back Yard", "Side Yard", "Garden Strip", "Zone 5", "Zone 6"];
-    const nextName =
-      presetNames.find((n) => !zones.some((z) => z.name === n)) ?? `Zone ${zones.length + 1}`;
+  const handleAddZone = (points: LatLon[], boxAreaSqFt: number) => {
+    const name =
+      ["Front Yard", "Back Yard", "Side Yard"].find((n) => !zones.some((z) => z.name === n)) ??
+      `Yard ${zones.length + 1}`;
     const newZone: LawnZone = {
+      ...activeZone,
       id: `zone_${Date.now().toString(36)}`,
-      name: nextName,
-      grass,
-      areaSqFt: "2500",
-      precipRate,
-      efficiency,
-      parcelCoords: null,
+      name,
+      areaSqFt: String(boxAreaSqFt),
+      parcelCoords: calcPolygonCentroid(points),
+      points,
+      isEstimate: true,
     };
-    const nextZones = [...zones, newZone];
-    persistZones(nextZones);
-    handleSelectZone(newZone);
+    updateZones((prev) => [...prev, newZone]);
+    setActiveZoneId(newZone.id);
   };
 
   const handleRemoveZone = (id: string) => {
     if (zones.length <= 1) return;
     const nextZones = zones.filter((z) => z.id !== id);
-    persistZones(nextZones);
-    if (activeZoneId === id) {
-      handleSelectZone(nextZones[0]);
-    }
+    updateZones(() => nextZones);
+    if (activeZone.id === id) setActiveZoneId(nextZones[0].id);
   };
 
-  const currentYear = new Date().getFullYear();
-  const thisYearApps = applications.filter(
-    (a) => new Date(`${a.dateIso}T12:00:00Z`).getFullYear() === currentYear
-  );
-  const trackedAnnualN = thisYearApps.reduce((sum, a) => sum + a.rateLbPer1000SqFt, 0);
+  const handleShapeChange = async (id: string, change: YardShapeChange) => {
+    const areaPatch =
+      change.areaSqFt === null
+        ? {}
+        : { areaSqFt: String(change.areaSqFt), isEstimate: change.isEstimate };
+    updateZone(id, { points: change.points, ...areaPatch });
+
+    const centroid = calcPolygonCentroid(change.points);
+    if (!centroid || change.areaSqFt === null) return;
+
+    const prevCenter = parcelCoords ?? data?.coords;
+    const moved = !prevCenter || isFar(centroid, prevCenter);
+    const found =
+      change.stateCode || !moved
+        ? { zip: change.zip, stateCode: change.stateCode }
+        : await reverseGeocode(centroid);
+    const nextState = moved || found.stateCode ? toRuleCode(found.stateCode) : stateCode;
+    const nextZip = found.zip ?? zip;
+
+    updateZones((prev) =>
+      prev.map((z) =>
+        z.id === id
+          ? { ...z, parcelCoords: centroid }
+          : moved
+            ? { ...z, points: [], parcelCoords: null } // outlines at the old address
+            : z
+      )
+    );
+    setLocationCoords(centroid);
+    setStateCode(nextState);
+    setZip(nextZip);
+    setZipDraft(null);
+    saveSavedLocation({ zip: nextZip, stateCode: nextState, coords: centroid });
+  };
+
+  // A new ZIP is a new location, so outlines traced at the old one no longer apply
+  const handleZipChange = (raw: string) => {
+    const next = raw.replace(/\D/g, "").slice(0, 5);
+    if (next.length < 5) {
+      setZipDraft(next);
+      return;
+    }
+    setZipDraft(null);
+    if (next === zip) return;
+    setZip(next);
+    setLocationCoords(null);
+    updateZones((prev) => prev.map((z) => ({ ...z, points: [], parcelCoords: null })));
+  };
+
+  // Past dates can't be planned; anything before today is treated as today
+  const planDate = plannedDate > todayIso ? plannedDate : todayIso;
+  const planYear = planDate.slice(0, 4);
+  // Older entries have no yard and count toward every yard
+  const yardApps = applications.filter((a) => !a.zoneId || a.zoneId === activeZone.id);
+  const trackedAnnualN = yardApps
+    .filter((a) => a.dateIso.startsWith(planYear))
+    .reduce((sum, a) => sum + a.rateLbPer1000SqFt, 0);
 
   const saveApps = (next: LoggedApplication[]) => {
     setApplications(next);
@@ -369,28 +407,19 @@ export default function LawnBalanceApp() {
     }
   };
 
-  const handleLogApplication = () => {
-    const rate = data?.fertilizer.rateLbPer1000SqFt ?? 0.6;
-    const productMassLb = Number((data?.fertilizer.productMassLb ?? 0).toFixed(1));
-    const entry: LoggedApplication = {
-      id: `app_${Date.now().toString(36)}`,
-      dateIso: data?.dateIso ?? new Date().toISOString().slice(0, 10),
-      rateLbPer1000SqFt: rate,
-      productMassLb,
-    };
-    saveApps([entry, ...applications]);
-  };
-
-  const handleRemoveApplication = (id: string) => {
-    saveApps(applications.filter((a) => a.id !== id));
-  };
-
   const [data, setData] = useState<RecommendResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestIdRef = useRef(0);
+
+  const parcelLat = parcelCoords?.lat;
+  const parcelLon = parcelCoords?.lon;
+  // By ZIP, the server works out the state; only mapped yards need to send it
+  const sentStateCode = parcelCoords ? stateCode : undefined;
 
   const fetchRecommendation = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -399,10 +428,10 @@ export default function LawnBalanceApp() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode,
-          ...(mode === "live" && plannedDate && plannedDate !== todayIso ? { plannedDate } : {}),
+          ...(mode === "live" && planDate !== todayIso ? { plannedDate: planDate } : {}),
           zip,
-          ...(parcelCoords ? { lat: parcelCoords.lat, lon: parcelCoords.lon } : {}),
-          stateCode,
+          ...(parcelLat !== undefined ? { lat: parcelLat, lon: parcelLon } : {}),
+          stateCode: sentStateCode,
           grass,
           areaSqFt: parseFloat(areaSqFt) || 0,
           containerAreaCm2: parseFloat(containerCm2) || 1000,
@@ -417,23 +446,31 @@ export default function LawnBalanceApp() {
         }),
       });
       const json = (await res.json()) as RecommendResponse;
+      if (requestId !== requestIdRef.current) return; // a newer request replaced this one
       if (!res.ok || json.error) {
         setError(json.error ?? "Could not calculate recommendation.");
       } else {
         setData(json);
+        if (!sentStateCode) {
+          setStateCode(json.stateRule.code);
+          saveSavedLocation({ zip, stateCode: json.stateRule.code, coords: null });
+        }
       }
     } catch {
-      setError("Network error contacting recommendation service.");
+      if (requestId === requestIdRef.current) {
+        setError("Network error contacting recommendation service.");
+      }
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   }, [
     mode,
-    plannedDate,
+    planDate,
     todayIso,
     zip,
-    parcelCoords,
-    stateCode,
+    parcelLat,
+    parcelLon,
+    sentStateCode,
     grass,
     areaSqFt,
     containerCm2,
@@ -457,10 +494,34 @@ export default function LawnBalanceApp() {
     };
   }, [fetchRecommendation]);
 
+  const beyondForecast = data?.horizon === "beyond";
+  const lastForecastDate = data?.forecastDays[data.forecastDays.length - 1]?.date;
+  const forecastRange =
+    data && lastForecastDate
+      ? data.dateIso === lastForecastDate
+        ? formatShortDate(data.dateIso)
+        : `${formatShortDate(data.dateIso)}–${formatShortDate(lastForecastDate)}`
+      : "";
+  // Amounts only look like a "go" when feeding is allowed
+  const canFeed = data?.decision.canApplyToday ?? false;
+  const amountColor = canFeed ? "#1F9D55" : "#7C8E94";
+  const holdLabel =
+    !data || canFeed
+      ? null
+      : data.decision.nextEligibleLabel
+        ? `Not before ${data.decision.nextEligibleLabel}`
+        : "On hold";
+  const feedings = data
+    ? calcFeedingCounts(
+        data.decision.appliedAnnualN,
+        data.decision.annualCapN,
+        data.decision.ratePerAppN
+      )
+    : null;
   const C = 2 * Math.PI * 84;
   const whc = data?.soil.whcInches ?? 1.2;
-  const storFrac = Math.min(1, (data?.soil.currentStorageInches ?? 0) / whc);
-  const projFrac = Math.min(1, (data?.soil.projectedStorage72hInches ?? 0) / whc);
+  const storFrac = beyondForecast ? 0 : Math.min(1, (data?.soil.currentStorageInches ?? 0) / whc);
+  const projFrac = beyondForecast ? 0 : Math.min(1, (data?.soil.projectedStorage72hInches ?? 0) / whc);
   const exceedsWhc = (data?.soil.projectedStorage72hInches ?? 0) > whc;
   const storDash = `${(storFrac * C).toFixed(1)} ${C.toFixed(1)}`;
   const projDash = `${(projFrac * C).toFixed(1)} ${C.toFixed(1)}`;
@@ -472,6 +533,19 @@ export default function LawnBalanceApp() {
     selectedCheckId && data
       ? data.decision.checks.find((c) => c.id === selectedCheckId) ?? null
       : null;
+
+  // Stable reference so the map only redraws its handles when a yard changes
+  const mapYards = useMemo(
+    () =>
+      zones.map((z) => ({
+        id: z.id,
+        name: z.name,
+        points: z.points,
+        areaSqFt: parseFloat(z.areaSqFt) || 0,
+        isEstimate: z.isEstimate,
+      })),
+    [zones]
+  );
 
   return (
     <div className="min-h-screen bg-[#EEF4F2] text-[#0F2A33]">
@@ -526,7 +600,11 @@ export default function LawnBalanceApp() {
             <input
               type="date"
               aria-label="Application date"
+              min={todayIso}
               value={plannedDate}
+              onBlur={() => {
+                if (plannedDate < todayIso) setPlannedDate(todayIso);
+              }}
               onChange={(e) => {
                 setMode("live");
                 setPlannedDate(e.target.value || todayIso);
@@ -535,7 +613,7 @@ export default function LawnBalanceApp() {
                 mode === "live" ? "text-white [color-scheme:dark]" : "text-[#0F2A33]"
               }`}
             />
-            {(mode !== "live" || plannedDate !== todayIso) && (
+            {(mode !== "live" || planDate !== todayIso) && (
               <button
                 type="button"
                 onClick={() => {
@@ -606,43 +684,14 @@ export default function LawnBalanceApp() {
           </div>
         )}
 
-        {/* 1. Above-the-fold Row: Compact House Map Widget (left) + Hero Verdict & Soil Ring (right) */}
+        {/* 1. Verdict & soil ring first (phones), with the map to its left on wide screens */}
         <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-12">
-          <div className="lg:col-span-5">
-            <LawnMapCard
-              centerLat={parcelCoords?.lat ?? data?.coords.lat ?? 40.8682}
-              centerLon={parcelCoords?.lon ?? data?.coords.lon ?? -73.4257}
-              stateCode={stateCode}
-              areaSqFt={parseFloat(areaSqFt) || 0}
-              onLawnChange={({
-                areaSqFt: drawnArea,
-                centroid,
-                zip: matchedZip,
-                stateCode: matchedState,
-              }) => {
-                setAreaSqFt(String(drawnArea));
-                setParcelCoords(centroid);
-                updateActiveZone({ areaSqFt: String(drawnArea), parcelCoords: centroid });
-                const nextZip = matchedZip || zip;
-                const nextState =
-                  matchedState && SUPPORTED_STATE_CODES.has(matchedState)
-                    ? matchedState
-                    : stateCode;
-                if (matchedZip) setZip(matchedZip);
-                if (matchedState && SUPPORTED_STATE_CODES.has(matchedState)) {
-                  setStateCode(matchedState);
-                }
-                saveSavedLocation({ zip: nextZip, stateCode: nextState, coords: centroid });
-              }}
-            />
-          </div>
-
           <section className="flex flex-wrap items-center justify-center gap-6 rounded-3xl bg-white p-6 sm:justify-start sm:gap-8 sm:p-7 lg:col-span-7">
             <button
               type="button"
               onClick={() => setShowWaterDetail((v) => !v)}
               title="Click for soil water details"
-              className="relative h-[180px] w-[180px] flex-none cursor-pointer bg-transparent p-0 text-left"
+              className="relative order-last h-[180px] w-[180px] sm:order-none flex-none cursor-pointer bg-transparent p-0 text-left"
             >
               <svg
                 width="180"
@@ -659,7 +708,7 @@ export default function LawnBalanceApp() {
                   fill="none"
                   stroke={exceedsWhc ? "#F4A27E" : "#9ECBEE"}
                   strokeWidth="16"
-                  strokeLinecap="round"
+                  strokeLinecap={projFrac > 0 ? "round" : "butt"}
                   strokeDasharray={projDash}
                   transform="rotate(-90 100 100)"
                 />
@@ -670,21 +719,25 @@ export default function LawnBalanceApp() {
                   fill="none"
                   stroke="#1677C9"
                   strokeWidth="16"
-                  strokeLinecap="round"
+                  strokeLinecap={storFrac > 0 ? "round" : "butt"}
                   strokeDasharray={storDash}
                   transform="rotate(-90 100 100)"
                 />
               </svg>
               <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
                 <span className="font-[family-name:var(--font-sora)] text-[40px] font-semibold leading-none text-[#0F2A33]">
-                  {data ? `${data.soil.storagePct}%` : "—"}
+                  {data && !beyondForecast ? `${data.soil.storagePct}%` : "—"}
                 </span>
                 <span className="text-xs text-[#4A5F66]">soil water</span>
                 <span
                   className="mt-1 text-xs font-semibold"
-                  style={{ color: exceedsWhc ? "#B83A0A" : "#1677C9" }}
+                  style={{ color: exceedsWhc && !beyondForecast ? "#B83A0A" : "#1677C9" }}
                 >
-                  {data ? `${data.soil.projectedPct}% after rain` : "Loading…"}
+                  {!data
+                    ? "Loading…"
+                    : beyondForecast
+                      ? "no forecast yet"
+                      : `${data.soil.projectedPct}% after rain`}
                 </span>
               </div>
             </button>
@@ -712,7 +765,8 @@ export default function LawnBalanceApp() {
 
               <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
                 {(data?.decision.checks ?? []).map((c) => {
-                  const color = c.pass ? "#157A41" : "#B83A0A";
+                  const later = c.status === "Later";
+                  const color = later ? "#4A5F66" : c.pass ? "#157A41" : "#B83A0A";
                   const isSelected = selectedCheckId === c.id;
                   return (
                     <button
@@ -724,13 +778,13 @@ export default function LawnBalanceApp() {
                     >
                       <div
                         role="img"
-                        aria-label={`${c.label}: ${c.pass ? "passes" : "fails"}`}
+                        aria-label={`${c.label}: ${later ? "not known yet" : c.pass ? "passes" : "fails"}`}
                         className="flex h-11 w-11 items-center justify-center rounded-full transition-transform group-hover:scale-105"
                         style={
                           c.pass
                             ? {
-                                background: "#E2F5EA",
-                                boxShadow: isSelected ? "0 0 0 2px #157A41" : undefined,
+                                background: later ? "#EEF4F2" : "#E2F5EA",
+                                boxShadow: isSelected ? `0 0 0 2px ${color}` : undefined,
                               }
                             : {
                                 background: "#FDEDE6",
@@ -787,7 +841,7 @@ export default function LawnBalanceApp() {
                 </div>
               )}
 
-              {showWaterDetail && data && (
+              {showWaterDetail && data && !beyondForecast && (
                 <div className="flex items-start justify-between gap-3 rounded-2xl bg-[#F4F9FD] px-3.5 py-2.5 text-xs leading-relaxed text-[#0F2A33]">
                   <div>
                     <strong className="text-[#1677C9]">Soil water:</strong>{" "}
@@ -796,7 +850,8 @@ export default function LawnBalanceApp() {
                     {data.soil.whcSource === "ssurgo" ? " · SSURGO" : ""}),{" "}
                     {data.soil.projectedStorage72hInches.toFixed(2)} in after 72h rain. Need{" "}
                     {data.irrigation.etlInches.toFixed(2)} in minus{" "}
-                    {data.irrigation.effectiveRainInches.toFixed(2)} in rain.
+                    {data.irrigation.effectiveRainInches.toFixed(2)} in rain; soil water covers{" "}
+                    {(data.irrigation.deficitInches - data.irrigation.needInches).toFixed(2)} in.
                   </div>
                   <button
                     type="button"
@@ -810,6 +865,20 @@ export default function LawnBalanceApp() {
               )}
             </div>
           </section>
+
+          <div className="lg:order-first lg:col-span-5">
+            <LawnMapCard
+              centerLat={parcelCoords?.lat ?? data?.coords.lat ?? 40.8682}
+              centerLon={parcelCoords?.lon ?? data?.coords.lon ?? -73.4257}
+              stateCode={stateCode}
+              yards={mapYards}
+              activeYardId={activeZone.id}
+              onSelectYard={setActiveZoneId}
+              onAddYard={handleAddZone}
+              onRemoveYard={handleRemoveZone}
+              onShapeChange={handleShapeChange}
+            />
+          </div>
         </div>
 
         {/* 2. Slim Lawn Controls Strip + collapsible Advanced options */}
@@ -818,7 +887,6 @@ export default function LawnBalanceApp() {
             <GrassPicker
               selectedId={grass}
               onSelect={(plant) => {
-                setGrass(plant.id);
                 updateActiveZone({ grass: plant.id });
               }}
             />
@@ -831,8 +899,7 @@ export default function LawnBalanceApp() {
                   min={0}
                   value={areaSqFt}
                   onChange={(e) => {
-                    setAreaSqFt(e.target.value);
-                    updateActiveZone({ areaSqFt: e.target.value });
+                    updateActiveZone({ areaSqFt: e.target.value, isEstimate: false });
                   }}
                   className="h-9 min-w-0 border-0 border-b border-[#C9D6D4] bg-transparent text-sm font-medium normal-case tracking-normal text-[#0F2A33] focus:border-[#157A41] focus:outline-none"
                 />
@@ -849,24 +916,15 @@ export default function LawnBalanceApp() {
 
             <FertilizerPicker selectedId={productId} onSelect={handleProductSelect} />
 
-            <label className="flex min-w-[115px] flex-[1_1_125px] flex-col text-xs font-semibold uppercase tracking-[0.06em] text-[#4A5F66]">
+            <div className="flex min-w-[115px] flex-[1_1_125px] flex-col text-xs font-semibold uppercase tracking-[0.06em] text-[#4A5F66]">
               State
-              <select
-                value={stateCode}
-                onChange={(e) => {
-                  setStateCode(e.target.value);
-                  saveSavedLocation({ zip, stateCode: e.target.value, coords: parcelCoords });
-                }}
-                className="h-9 min-w-0 border-0 border-b border-[#C9D6D4] bg-transparent text-sm font-medium normal-case tracking-normal text-[#0F2A33] focus:border-[#157A41] focus:outline-none"
+              <span
+                title="Set from your address or ZIP"
+                className="flex min-h-9 items-center text-sm font-medium normal-case tracking-normal text-[#0F2A33]"
               >
-                {STATE_RULES.map((r) => (
-                  <option key={r.code} value={r.code}>
-                    {r.name}
-                    {r.status === "pending" ? " (pending)" : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+                {getStateRule(stateCode).name}
+              </span>
+            </div>
 
             <button
               type="button"
@@ -879,47 +937,6 @@ export default function LawnBalanceApp() {
 
           {showAdvanced && (
             <div className="flex flex-wrap items-end gap-x-6 gap-y-3 border-t border-[#EEF4F2] pt-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {zones.map((z) => {
-                  const isCur = z.id === activeZoneId;
-                  return (
-                    <span
-                      key={z.id}
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                        isCur
-                          ? "bg-[#0F2A33] text-white"
-                          : "border border-[#C9D6D4] text-[#0F2A33]"
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSelectZone(z)}
-                        className="cursor-pointer bg-transparent text-inherit"
-                      >
-                        {z.name}
-                      </button>
-                      {zones.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveZone(z.id)}
-                          aria-label={`Remove ${z.name}`}
-                          className="ml-0.5 cursor-pointer opacity-70 hover:opacity-100"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={handleAddZone}
-                  className="cursor-pointer rounded-full border border-dashed border-[#157A41] px-2.5 py-1 text-xs font-semibold text-[#157A41]"
-                >
-                  + Zone
-                </button>
-              </div>
-
               <div className="flex items-center rounded-full border border-[#C9D6D4] p-0.5 text-xs font-semibold">
                 <button
                   type="button"
@@ -947,15 +964,11 @@ export default function LawnBalanceApp() {
                   type="text"
                   inputMode="numeric"
                   maxLength={5}
-                  value={zip}
+                  value={zipDraft ?? zip}
                   onChange={(e) => {
-                    const nextZip = e.target.value.replace(/\D/g, "").slice(0, 5);
-                    setZip(nextZip);
-                    setParcelCoords(null);
-                    if (nextZip.length === 5) {
-                      saveSavedLocation({ zip: nextZip, stateCode, coords: null });
-                    }
+                    handleZipChange(e.target.value);
                   }}
+                  onBlur={() => setZipDraft(null)}
                   className="h-8 border-0 border-b border-[#C9D6D4] bg-transparent text-xs font-medium text-[#0F2A33] focus:border-[#157A41] focus:outline-none"
                 />
               </label>
@@ -968,7 +981,6 @@ export default function LawnBalanceApp() {
                   min={0.1}
                   value={precipRate}
                   onChange={(e) => {
-                    setPrecipRate(e.target.value);
                     updateActiveZone({ precipRate: e.target.value });
                   }}
                   className="h-8 border-0 border-b border-[#C9D6D4] bg-transparent text-xs font-medium text-[#0F2A33] focus:border-[#157A41] focus:outline-none"
@@ -984,7 +996,6 @@ export default function LawnBalanceApp() {
                   max={1}
                   value={efficiency}
                   onChange={(e) => {
-                    setEfficiency(e.target.value);
                     updateActiveZone({ efficiency: e.target.value });
                   }}
                   className="h-8 border-0 border-b border-[#C9D6D4] bg-transparent text-xs font-medium text-[#0F2A33] focus:border-[#157A41] focus:outline-none"
@@ -1083,26 +1094,32 @@ export default function LawnBalanceApp() {
               <>
                 <div className="flex items-baseline gap-2">
                   <span className="font-[family-name:var(--font-sora)] text-[64px] font-semibold leading-none text-[#1677C9]">
-                    {data ? Math.round(data.irrigation.runTimeMin) : "—"}
+                    {data && !beyondForecast ? Math.round(data.irrigation.runTimeMin) : "—"}
                   </span>
                   <span className="text-lg text-[#4A5F66]">min</span>
                 </div>
                 <span className="text-sm text-[#4A5F66]">
-                  Water this week ·{" "}
-                  {data ? Math.round(data.irrigation.volumeGallons).toLocaleString("en-US") : "—"}{" "}
-                  gal
+                  {beyondForecast
+                    ? "Water · no forecast yet"
+                    : `${data?.horizon === "forecast" ? `Water ${forecastRange}` : "Water this week"} · ${
+                        data ? Math.round(data.irrigation.volumeGallons).toLocaleString("en-US") : "—"
+                      } gal`}
+                  {zones.length > 1 ? ` · ${activeZone.name}` : ""}
                 </span>
               </>
             ) : (
               <>
                 <div className="flex items-baseline gap-2">
                   <span className="font-[family-name:var(--font-sora)] text-[56px] font-semibold leading-none text-[#1677C9]">
-                    {data ? Math.round(data.container.waterMl).toLocaleString("en-US") : "—"}
+                    {data && !beyondForecast
+                      ? Math.round(data.container.waterMl).toLocaleString("en-US")
+                      : "—"}
                   </span>
                   <span className="text-lg text-[#4A5F66]">mL</span>
                 </div>
                 <span className="text-sm text-[#4A5F66]">
-                  Container water · deficit {data ? data.irrigation.deficitInches.toFixed(2) : "—"}{" "}
+                  Container water · deficit{" "}
+                  {data && !beyondForecast ? data.irrigation.deficitInches.toFixed(2) : "—"}{" "}
                   in
                 </span>
               </>
@@ -1113,8 +1130,8 @@ export default function LawnBalanceApp() {
             <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true">
               <path
                 d="M5 20c0-8 5-14 14-15-1 9-7 14-15 14M5 20l7-7"
-                fill="#D4F0DF"
-                stroke="#157A41"
+                fill={canFeed ? "#D4F0DF" : "#EEF4F2"}
+                stroke={canFeed ? "#157A41" : amountColor}
                 strokeWidth="1.8"
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -1123,26 +1140,32 @@ export default function LawnBalanceApp() {
             {unitMode === "lawn" ? (
               <>
                 <div className="flex items-baseline gap-2">
-                  <span className="font-[family-name:var(--font-sora)] text-[64px] font-semibold leading-none text-[#1F9D55]">
+                  <span
+                    className="font-[family-name:var(--font-sora)] text-[64px] font-semibold leading-none"
+                    style={{ color: amountColor }}
+                  >
                     {data ? data.fertilizer.productMassLb.toFixed(1) : "—"}
                   </span>
                   <span className="text-lg text-[#4A5F66]">lb</span>
                 </div>
                 <span className="text-sm text-[#4A5F66]">
-                  Product per feeding · {data ? data.fertilizer.nitrogenLb.toFixed(1) : "—"} lb N ·{" "}
-                  {pVal}% P
+                  {holdLabel ?? "Product per feeding"} · {data ? data.fertilizer.nitrogenLb.toFixed(1) : "—"} lb N ·{" "}
+                  {pVal}% P{zones.length > 1 ? ` · ${activeZone.name}` : ""}
                 </span>
               </>
             ) : (
               <>
                 <div className="flex items-baseline gap-2">
-                  <span className="font-[family-name:var(--font-sora)] text-[56px] font-semibold leading-none text-[#1F9D55]">
+                  <span
+                    className="font-[family-name:var(--font-sora)] text-[56px] font-semibold leading-none"
+                    style={{ color: amountColor }}
+                  >
                     {data ? data.container.productMassG.toFixed(1) : "—"}
                   </span>
                   <span className="text-lg text-[#4A5F66]">g</span>
                 </div>
                 <span className="text-sm text-[#4A5F66]">
-                  Container product · {data ? data.container.nitrogenG.toFixed(2) : "—"} g N ·{" "}
+                  {holdLabel ?? "Container product"} · {data ? data.container.nitrogenG.toFixed(2) : "—"} g N ·{" "}
                   {pVal}% P
                 </span>
               </>
@@ -1150,8 +1173,15 @@ export default function LawnBalanceApp() {
           </article>
 
           <article className="flex flex-col gap-3 rounded-3xl bg-white p-7">
-            <span className="text-sm text-[#4A5F66]">Rain, next 7 days</span>
-            <div className="grid h-[84px] grid-cols-7 items-end gap-1.5">
+            <span className="text-sm text-[#4A5F66]">{data?.horizon === "forecast" ? `Rain, ${forecastRange}` : "Rain, next 7 days"}</span>
+            {beyondForecast && (
+              <span className="flex h-[84px] items-center text-sm text-[#4A5F66]">
+                No forecast yet for {data ? formatShortDate(data.dateIso) : ""}
+              </span>
+            )}
+            <div
+              className={`${beyondForecast ? "hidden" : "grid"} h-[84px] grid-cols-7 items-end gap-1.5`}
+            >
               {(data?.forecastDays ?? []).slice(0, 7).map((d, idx) => {
                 const dayIdx = new Date(`${d.date}T12:00:00Z`).getUTCDay();
                 const heightPx = Math.max(6, Math.min(64, Math.round(d.precipInches * 64)));
@@ -1169,15 +1199,15 @@ export default function LawnBalanceApp() {
                       }}
                     />
                     <span className="text-xs text-[#4A5F66]">
-                      {idx === 0 ? "Now" : DAY_LETTERS[dayIdx]}
+                      {idx === 0 && data?.horizon !== "forecast" ? "Now" : DAY_LETTERS[dayIdx]}
                     </span>
                   </div>
                 );
               })}
             </div>
             <span className="text-[13px] text-[#4A5F66]">
-              {data ? `${data.rainTotalInches.toFixed(2)} in total` : "—"}
-              {data?.nws?.shortForecast
+              {data && !beyondForecast ? `${data.rainTotalInches.toFixed(2)} in total` : "—"}
+              {data?.horizon === "today" && data.nws?.shortForecast
                 ? ` · ${data.nws.shortForecast}${
                     data.nws.precipChancePct !== null ? ` (${data.nws.precipChancePct}%)` : ""
                   }`
@@ -1192,43 +1222,50 @@ export default function LawnBalanceApp() {
             <span className="text-sm font-semibold">
               Fertilizer year · {data?.stateRule.name ?? stateCode}
             </span>
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-[13px] text-[#4A5F66]">
-                {data
-                  ? `${data.decision.appliedAnnualN.toFixed(1)} of ${data.decision.annualCapN.toFixed(1)} lb N / 1,000 ft² used`
-                  : "—"}
+            {data && feedings && (
+              <span
+                title={`${data.decision.appliedAnnualN.toFixed(1)} of ${data.decision.annualCapN.toFixed(1)} lb N per 1,000 ft²`}
+                className="flex items-center gap-2 text-[13px] text-[#4A5F66]"
+              >
+                <span aria-hidden="true" className="flex items-center gap-1.5">
+                  {Array.from({ length: feedings.allowed }, (_, i) => (
+                    <span
+                      key={i}
+                      className="h-3.5 w-3.5 rounded-full border-2"
+                      style={{
+                        borderColor: feedings.over ? "#B83A0A" : "#157A41",
+                        background:
+                          i >= feedings.used
+                            ? "transparent"
+                            : feedings.over
+                              ? "#B83A0A"
+                              : "#157A41",
+                      }}
+                    />
+                  ))}
+                </span>
+                <span className={feedings.over ? "font-semibold text-[#B83A0A]" : ""}>
+                  {feedings.over
+                    ? "Over yearly limit"
+                    : `${feedings.used} of ${feedings.allowed} feedings`}
+                  {mode === "live" ? ` · ${planYear}` : ""}
+                </span>
               </span>
-              {mode === "live" && (
-                <button
-                  type="button"
-                  onClick={handleLogApplication}
-                  className="cursor-pointer rounded-full border border-[#157A41] bg-[#E2F5EA] px-3 py-1 text-xs font-semibold text-[#157A41] transition-colors hover:bg-[#D4F0DF]"
-                >
-                  + Log feeding
-                </button>
-              )}
-            </div>
+            )}
           </div>
 
-          {mode === "live" && thisYearApps.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              {thisYearApps.map((app) => (
-                <span
-                  key={app.id}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#EEF4F2] px-3 py-1 text-xs font-medium text-[#0F2A33]"
-                >
-                  {app.dateIso} · {app.rateLbPer1000SqFt.toFixed(1)} lb N/1k
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveApplication(app.id)}
-                    aria-label={`Remove logged feeding from ${app.dateIso}`}
-                    className="ml-0.5 cursor-pointer text-[#4A5F66] hover:text-[#B83A0A]"
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
+          {mode === "live" && data && (
+            <FeedingLog
+              applications={applications}
+              yardApplications={yardApps}
+              zoneId={activeZone.id}
+              year={planYear}
+              todayIso={todayIso}
+              stateRule={data.stateRule}
+              productMassLb={data.fertilizer.productMassLb}
+              holdToday={data.horizon === "today" && !data.decision.canApplyToday}
+              onChange={saveApps}
+            />
           )}
 
           <div className="grid grid-cols-12 gap-1">
