@@ -30,9 +30,11 @@ npm run dev       # or double-click dev.bat on Windows
 ```
 
 ```bash
-npm test          # 27 Vitest unit tests
+npm test          # 30 Vitest unit tests
 npm run build     # Production build (or double-click prod.bat)
 ```
+
+`dev.bat` and `prod.bat` open on the first free port (from 3100 and 3500) and never stop servers that are already running.
 
 ### Optional Environment Variables
 - `DATABASE_URL` — Postgres / Supabase URL for persistent timestamped query logs (auto-creates `query_logs`).

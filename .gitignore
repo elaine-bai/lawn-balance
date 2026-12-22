@@ -30,6 +30,7 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+tsconfig.local.json
 
 # local runtime query logs
 data/query-log.jsonl
