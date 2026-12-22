@@ -49,6 +49,24 @@ export function simulateSoilDay(
   };
 }
 
+/** Share of WHC turf can use before it needs irrigation (management allowed depletion, FAO-56). */
+export const ALLOWED_DEPLETION = 0.5;
+
+/**
+ * Irrigation actually needed (inches): the weather deficit, less water already
+ * stored above the allowed-depletion level. Never irrigates saturated soil.
+ */
+export function calcIrrigationNeed(params: {
+  deficitInches: number;
+  storageInches: number;
+  whcInches: number;
+  top2InSaturated: boolean;
+}): number {
+  if (params.top2InSaturated || params.deficitInches <= 0) return 0;
+  const usable = Math.max(0, params.storageInches - params.whcInches * ALLOWED_DEPLETION);
+  return Math.max(0, params.deficitInches - usable);
+}
+
 /**
  * Computes root-zone water balance over the past 7 days and projects 72h forecast rain.
  */

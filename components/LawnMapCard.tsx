@@ -22,24 +22,32 @@ interface AutoLawnResponse {
   method: string;
 }
 
-interface YardShape {
+export interface MapYard {
   id: string;
-  label: string;
+  name: string;
   points: LatLon[];
-  autoAreaOverride: number | null;
+  areaSqFt: number;
+  isEstimate: boolean;
+}
+
+export interface YardShapeChange {
+  points: LatLon[];
+  areaSqFt: number | null; // null = shape incomplete, keep the current area
+  isEstimate: boolean;
+  zip?: string;
+  stateCode?: string;
 }
 
 export interface LawnMapCardProps {
   centerLat: number;
   centerLon: number;
   stateCode: string;
-  areaSqFt: number;
-  onLawnChange: (result: {
-    areaSqFt: number;
-    centroid: LatLon;
-    zip?: string;
-    stateCode?: string;
-  }) => void;
+  yards: MapYard[];
+  activeYardId: string;
+  onSelectYard: (id: string) => void;
+  onAddYard: (box: LatLon[], areaSqFt: number) => void;
+  onRemoveYard: (id: string) => void;
+  onShapeChange: (id: string, change: YardShapeChange) => void;
 }
 
 type TileLayerKind = "nys-ortho" | "esri-sat" | "osm";
@@ -77,24 +85,16 @@ const TILE_LAYERS: Record<
   },
 };
 
-function computeTotalArea(shapes: YardShape[]): number {
-  return shapes.reduce((sum, s) => {
-    const polyArea = Math.round(calcPolygonAreaSqFt(s.points));
-    return sum + (s.autoAreaOverride ?? polyArea);
-  }, 0);
-}
-
-function computeCombinedCentroid(shapes: YardShape[]): LatLon | null {
-  const allPts = shapes.flatMap((s) => s.points);
-  return calcPolygonCentroid(allPts);
-}
-
 export default function LawnMapCard({
   centerLat,
   centerLon,
   stateCode,
-  areaSqFt,
-  onLawnChange,
+  yards,
+  activeYardId,
+  onSelectYard,
+  onAddYard,
+  onRemoveYard,
+  onShapeChange,
 }: LawnMapCardProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -106,20 +106,25 @@ export default function LawnMapCard({
   const skipNextSuggestRef = useRef(false);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
 
-  const onLawnChangeRef = useRef(onLawnChange);
-  onLawnChangeRef.current = onLawnChange;
+  const activeYard = yards.find((y) => y.id === activeYardId) ?? yards[0];
+
+  // Report a new outline for one yard; its area is always recomputed from the outline
+  const reportShape = (id: string, points: LatLon[]) => {
+    onShapeChange(id, {
+      points,
+      areaSqFt: points.length >= 3 ? Math.round(calcPolygonAreaSqFt(points)) : null,
+      isEstimate: false,
+    });
+  };
+
+  // Latest values for the Leaflet click handler, which is bound once on mount
+  const latestRef = useRef({ activeYard, reportShape });
+  latestRef.current = { activeYard, reportShape };
 
   const [expanded, setExpanded] = useState(false);
   const [layerKind, setLayerKind] = useState<TileLayerKind>(
     stateCode === "NY" ? "nys-ortho" : "esri-sat"
   );
-  const [shapes, setShapes] = useState<YardShape[]>([
-    { id: "yard-1", label: "Front Yard", points: [], autoAreaOverride: null },
-  ]);
-  const [activeShapeId, setActiveShapeId] = useState<string>("yard-1");
-  const activeShapeIdRef = useRef<string>("yard-1");
-  activeShapeIdRef.current = activeShapeId;
-
   const [buildingPoly, setBuildingPoly] = useState<LatLon[] | null>(null);
   const [userLocation, setUserLocation] = useState<LatLon | null>(null);
   const [liveDragArea, setLiveDragArea] = useState<number | null>(null);
@@ -131,26 +136,6 @@ export default function LawnMapCard({
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-
-  const activeShape = shapes.find((s) => s.id === activeShapeId) ?? shapes[0];
-  const totalShapesArea = computeTotalArea(shapes);
-  const drawnAreaSqFt = liveDragArea ?? totalShapesArea;
-
-  const notifyAreaChange = (
-    nextShapes: YardShape[],
-    meta?: { zip?: string; stateCode?: string }
-  ) => {
-    const area = computeTotalArea(nextShapes);
-    const centroid = computeCombinedCentroid(nextShapes);
-    if (centroid && area > 0) {
-      onLawnChangeRef.current({
-        areaSqFt: area,
-        centroid,
-        zip: meta?.zip,
-        stateCode: meta?.stateCode,
-      });
-    }
-  };
 
   // Mount Leaflet map once (tile layer is managed cleanly in its own effect below)
   useEffect(() => {
@@ -168,20 +153,8 @@ export default function LawnMapCard({
 
     map.on("click", (e: L.LeafletMouseEvent) => {
       setShowSuggestions(false);
-      const curId = activeShapeIdRef.current;
-      setShapes((prev) => {
-        const next = prev.map((s) =>
-          s.id === curId
-            ? {
-                ...s,
-                autoAreaOverride: null,
-                points: [...s.points, { lat: e.latlng.lat, lon: e.latlng.lng }],
-              }
-            : s
-        );
-        notifyAreaChange(next);
-        return next;
-      });
+      const { activeYard: yard, reportShape: report } = latestRef.current;
+      report(yard.id, [...yard.points, { lat: e.latlng.lat, lon: e.latlng.lng }]);
     });
 
     mapRef.current = map;
@@ -232,16 +205,20 @@ export default function LawnMapCard({
     };
   }, [showSuggestions]);
 
-  // Re-center zoomed in when ZIP/coords change externally and no points are drawn
+  // Re-center zoomed in when the location changes (tracing keeps the center nearby, so it won't jump)
   useEffect(() => {
     const map = mapRef.current;
-    const hasAnyPoints = shapes.some((s) => s.points.length > 0);
-    if (!map || hasAnyPoints) return;
+    if (!map) return;
     const cur = map.getCenter();
     if (Math.abs(cur.lat - centerLat) > 0.002 || Math.abs(cur.lng - centerLon) > 0.002) {
       map.setView([centerLat, centerLon], 18);
     }
-  }, [centerLat, centerLon, shapes]);
+  }, [centerLat, centerLon]);
+
+  // NYS aerial tiles are blank outside New York
+  useEffect(() => {
+    if (stateCode !== "NY") setLayerKind((k) => (k === "nys-ortho" ? "esri-sat" : k));
+  }, [stateCode]);
 
   // Single authoritative effect for basemap tile layer switching
   useEffect(() => {
@@ -311,8 +288,8 @@ export default function LawnMapCard({
       html: `<div title="Drag to move yard" style="width:24px;height:24px;border-radius:999px;background:#0F2A33;border:2px solid #FFFFFF;color:#FFFFFF;display:flex;align-items:center;justify-content:center;font-size:13px;line-height:1;box-shadow:0 2px 6px rgba(0,0,0,0.35);cursor:move;">✥</div>`,
     });
 
-    shapes.forEach((shape) => {
-      const isActive = shape.id === activeShapeId;
+    yards.forEach((shape) => {
+      const isActive = shape.id === activeYardId;
       const workingPts: LatLon[] = shape.points.map((p) => ({ ...p }));
 
       let poly: L.Polygon | null = null;
@@ -324,15 +301,16 @@ export default function LawnMapCard({
             fillColor: isActive ? "#1F9D55" : "#4A9CE2",
             fillOpacity: isActive ? 0.3 : 0.2,
             weight: isActive ? 2.5 : 2,
+            dashArray: shape.isEstimate ? "7 6" : undefined,
           }
         ).addTo(group);
 
         if (!isActive) {
           poly.on("click", (e) => {
             L.DomEvent.stopPropagation(e);
-            setActiveShapeId(shape.id);
+            onSelectYard(shape.id);
           });
-          poly.bindTooltip(`${shape.label} (click to edit)`);
+          poly.bindTooltip(`${shape.name} (click to edit)`);
         }
       }
 
@@ -356,22 +334,13 @@ export default function LawnMapCard({
           poly?.setLatLngs(workingPts.map((p) => [p.lat, p.lon] as [number, number]));
           const c = calcPolygonCentroid(workingPts);
           if (c && moveHandle) moveHandle.setLatLng([c.lat, c.lon]);
-          const otherArea = computeTotalArea(shapes.filter((s) => s.id !== shape.id));
-          setLiveDragArea(otherArea + Math.round(calcPolygonAreaSqFt(workingPts)));
+          setLiveDragArea(Math.round(calcPolygonAreaSqFt(workingPts)));
         });
 
         marker.on("dragend", () => {
           const updatedPts = workingPts.map((p) => ({ ...p }));
           setLiveDragArea(null);
-          setShapes((prev) => {
-            const next = prev.map((s) =>
-              s.id === shape.id
-                ? { ...s, points: updatedPts, autoAreaOverride: null }
-                : s
-            );
-            notifyAreaChange(next);
-            return next;
-          });
+          reportShape(shape.id, updatedPts);
         });
 
         cornerMarkers.push(marker);
@@ -411,20 +380,12 @@ export default function LawnMapCard({
 
         moveHandle.on("dragend", () => {
           const updatedPts = workingPts.map((p) => ({ ...p }));
-          setShapes((prev) => {
-            const next = prev.map((s) =>
-              s.id === shape.id
-                ? { ...s, points: updatedPts, autoAreaOverride: null }
-                : s
-            );
-            notifyAreaChange(next);
-            return next;
-          });
+          reportShape(shape.id, updatedPts);
         });
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shapes, activeShapeId, buildingPoly]);
+  }, [yards, activeYardId, buildingPoly]);
 
   // Blue current-location dot
   useEffect(() => {
@@ -480,7 +441,9 @@ export default function LawnMapCard({
     return () => {
       if (suggestTimerRef.current) clearTimeout(suggestTimerRef.current);
     };
-  }, [searchQuery, centerLat, centerLon]);
+    // Only typing should trigger a lookup; a location change must not reopen the list
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery]);
 
   const runAutoEstimate = async (
     lat: number,
@@ -495,22 +458,17 @@ export default function LawnMapCard({
       if (!res.ok) return;
       const data = (await res.json()) as AutoLawnResponse;
       if (Array.isArray(data.lawnPolygon) && data.lawnPolygon.length >= 3) {
-        const nextShapes: YardShape[] = [
-          {
-            id: "yard-1",
-            label: "Front Yard",
-            points: data.lawnPolygon,
-            autoAreaOverride: data.estimatedLawnSqFt,
-          },
-        ];
-        setShapes(nextShapes);
-        setActiveShapeId("yard-1");
         setBuildingPoly(data.buildingPolygon ?? null);
         mapRef.current?.fitBounds(
           L.latLngBounds(data.lawnPolygon.map((p) => [p.lat, p.lon] as [number, number])),
           { padding: [24, 24], maxZoom: 19 }
         );
-        notifyAreaChange(nextShapes, meta);
+        onShapeChange(activeYard.id, {
+          points: data.lawnPolygon,
+          areaSqFt: data.estimatedLawnSqFt,
+          isEstimate: true,
+          ...meta,
+        });
       }
     } finally {
       setEstimating(false);
@@ -610,11 +568,7 @@ export default function LawnMapCard({
   };
 
   const handleAddYard = () => {
-    const presetLabels = ["Back Yard", "Side Yard", "Yard 4", "Yard 5"];
-    const nextLabel =
-      presetLabels.find((l) => !shapes.some((s) => s.label === l)) ??
-      `Yard ${shapes.length + 1}`;
-    // Drop a small starter box offset slightly from the current map center so it's immediately draggable
+    // Drop a small starter box at the map center so it's immediately draggable
     const center = mapRef.current?.getCenter() ?? { lat: centerLat, lng: centerLon };
     const offsetLat = 0.00009;
     const offsetLon = 0.00012;
@@ -624,42 +578,14 @@ export default function LawnMapCard({
       { lat: center.lat + offsetLat / 2, lon: center.lng + offsetLon / 2 },
       { lat: center.lat + offsetLat / 2, lon: center.lng - offsetLon / 2 },
     ];
-    const id = `yard-${Date.now().toString(36)}`;
-    const nextShapes = [...shapes, { id, label: nextLabel, points: box, autoAreaOverride: null }];
-    setShapes(nextShapes);
-    setActiveShapeId(id);
-    notifyAreaChange(nextShapes);
+    onAddYard(box, Math.round(calcPolygonAreaSqFt(box)));
   };
 
-  const handleRemoveYard = (id: string) => {
-    if (shapes.length <= 1) return;
-    const nextShapes = shapes.filter((s) => s.id !== id);
-    setShapes(nextShapes);
-    if (activeShapeId === id) setActiveShapeId(nextShapes[0].id);
-    notifyAreaChange(nextShapes);
-  };
-
-  const handleUndo = () => {
-    setShapes((prev) => {
-      const next = prev.map((s) =>
-        s.id === activeShapeId
-          ? { ...s, autoAreaOverride: null, points: s.points.slice(0, -1) }
-          : s
-      );
-      notifyAreaChange(next);
-      return next;
-    });
-  };
+  const handleUndo = () => reportShape(activeYard.id, activeYard.points.slice(0, -1));
 
   const handleClearActive = () => {
-    setShapes((prev) => {
-      const next = prev.map((s) =>
-        s.id === activeShapeId ? { ...s, autoAreaOverride: null, points: [] } : s
-      );
-      notifyAreaChange(next);
-      return next;
-    });
-    if (shapes.length === 1) setBuildingPoly(null);
+    reportShape(activeYard.id, []);
+    if (yards.length === 1) setBuildingPoly(null);
   };
 
   return (
@@ -759,8 +685,8 @@ export default function LawnMapCard({
       <div className="flex flex-col gap-2 border-t border-[#EEF4F2] px-4 py-2.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-1">
-            {shapes.map((s) => {
-              const isCur = s.id === activeShapeId;
+            {yards.map((s) => {
+              const isCur = s.id === activeYardId;
               return (
                 <span
                   key={s.id}
@@ -772,16 +698,16 @@ export default function LawnMapCard({
                 >
                   <button
                     type="button"
-                    onClick={() => setActiveShapeId(s.id)}
+                    onClick={() => onSelectYard(s.id)}
                     className="cursor-pointer bg-transparent text-inherit"
                   >
-                    {s.label}
+                    {s.name}
                   </button>
-                  {shapes.length > 1 && (
+                  {yards.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => handleRemoveYard(s.id)}
-                      aria-label={`Remove ${s.label}`}
+                      onClick={() => onRemoveYard(s.id)}
+                      aria-label={`Remove ${s.name}`}
                       className="cursor-pointer opacity-75 hover:opacity-100"
                     >
                       ×
@@ -795,18 +721,29 @@ export default function LawnMapCard({
               onClick={handleAddYard}
               className="cursor-pointer rounded-full border border-dashed border-[#157A41] px-2 py-0.5 text-[11px] font-semibold text-[#157A41] hover:bg-[#E2F5EA]"
             >
-              + Back yard
+              + Yard
             </button>
           </div>
 
-          <span className="font-[family-name:var(--font-sora)] text-sm font-semibold text-[#157A41]">
-            {(drawnAreaSqFt > 0 ? drawnAreaSqFt : areaSqFt).toLocaleString("en-US")} ft²
+          <span className="flex items-center gap-1.5 font-[family-name:var(--font-sora)] text-sm font-semibold text-[#157A41]">
+            {activeYard.isEstimate && liveDragArea === null && (
+              <span
+                title="Rough guess, not measured. Drag the corners to fit your lawn."
+                className="rounded-full bg-[#FDEDE6] px-2 py-0.5 font-sans text-[11px] text-[#B83A0A]"
+              >
+                Estimate
+              </span>
+            )}
+            {activeYard.isEstimate && liveDragArea === null ? "~" : ""}
+            {(liveDragArea ?? activeYard.areaSqFt).toLocaleString("en-US")} ft²
           </span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <span className="text-[11px] text-[#4A5F66]">
-            Drag ✥ to move · drag corners · click map to trace
+            {activeYard.isEstimate && activeYard.points.length > 0
+              ? "Drag corners to fit your lawn"
+              : "Drag ✥ to move · drag corners · click map to trace"}
           </span>
           <div className="flex items-center gap-1">
             <button
@@ -820,7 +757,7 @@ export default function LawnMapCard({
             >
               {estimating ? "…" : "Auto"}
             </button>
-            {activeShape.points.length > 0 && (
+            {activeYard.points.length > 0 && (
               <>
                 <button
                   type="button"

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { computeSoilWaterBalance, DEFAULT_WHC_INCHES, simulateSoilDay } from "./soil";
+import {
+  calcIrrigationNeed,
+  computeSoilWaterBalance,
+  DEFAULT_WHC_INCHES,
+  simulateSoilDay,
+} from "./soil";
 import type { DailyWeather } from "./weather";
 
 describe("lib/soil — bucket water balance", () => {
@@ -48,6 +53,14 @@ describe("lib/soil — bucket water balance", () => {
     expect(state.forecast72hRainInches).toBeCloseTo(0.15, 5);
     expect(state.projectedStorage72hInches).toBeLessThan(DEFAULT_WHC_INCHES);
     expect(state.top2InSaturated).toBe(false);
+  });
+
+  it("never waters saturated soil, and uses stored water before irrigating", () => {
+    const base = { deficitInches: 0.3, whcInches: 1.2, top2InSaturated: false };
+    expect(calcIrrigationNeed({ ...base, storageInches: 1.15, top2InSaturated: true })).toBe(0);
+    expect(calcIrrigationNeed({ ...base, storageInches: 1.0 })).toBe(0);
+    expect(calcIrrigationNeed({ ...base, storageInches: 0.7 })).toBeCloseTo(0.2, 5);
+    expect(calcIrrigationNeed({ ...base, storageInches: 0.3 })).toBeCloseTo(0.3, 5);
   });
 
   it("flags top 2 inches saturated after heavy recent rain", () => {

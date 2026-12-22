@@ -47,6 +47,17 @@ function toInches(value: number, unit?: string): number {
   return value / MM_PER_INCH;
 }
 
+/** ETo and effective rain (80% of each day's rain, capped at 1.5 in/day) summed over the given days. */
+export function sumWaterDemand(days: DailyWeather[]): {
+  etoInches: number;
+  effectiveRainInches: number;
+} {
+  return {
+    etoInches: days.reduce((s, d) => s + d.etoInches, 0),
+    effectiveRainInches: days.reduce((s, d) => s + Math.min(d.precipInches, 1.5) * 0.8, 0),
+  };
+}
+
 export async function geocodeZip(zipRaw: string): Promise<GeoLocation> {
   const zip = zipRaw.trim().slice(0, 5);
   if (!/^\d{5}$/.test(zip)) {
@@ -88,14 +99,8 @@ export async function geocodeZip(zipRaw: string): Promise<GeoLocation> {
     return { ...known, source: "fallback" };
   }
 
-  return {
-    zip,
-    lat: 40.8682,
-    lon: -73.4257,
-    city: `ZIP ${zip}`,
-    stateCode: "NY",
-    source: "fallback",
-  };
+  // Never guess a location: the state (and its fertilizer law) is derived from it.
+  throw new Error(`Couldn't find ZIP ${zip}. Check it, or search your address on the map.`);
 }
 
 function buildFallbackWeather(location: GeoLocation, referenceDate = new Date()): WeatherBundle {
@@ -245,11 +250,8 @@ export async function fetchWeatherForLocation(location: GeoLocation): Promise<We
           )
         : undefined;
 
-    const weeklyEtoInches = forecastDays.reduce((s, d) => s + d.etoInches, 0);
-    const weeklyEffectiveRainInches = forecastDays.reduce(
-      (s, d) => s + Math.min(d.precipInches, 1.5) * 0.8,
-      0
-    );
+    const { etoInches: weeklyEtoInches, effectiveRainInches: weeklyEffectiveRainInches } =
+      sumWaterDemand(forecastDays);
 
     return {
       location,

@@ -180,3 +180,19 @@ export function calcFertilizerSummary(params: {
   const productMassLb = calcProductMassLb(nitrogenLb, params.percentN);
   return { rateLbPer1000SqFt: rate, nitrogenLb, productMassLb };
 }
+
+/**
+ * Yearly nitrogen budget as whole feedings. Allowed rounds down and used rounds
+ * up, so a partial feeding never makes the remaining budget look larger.
+ */
+export function calcFeedingCounts(
+  appliedN: number,
+  annualCapN: number,
+  ratePerAppN: number
+): { used: number; allowed: number; over: boolean } {
+  if (ratePerAppN <= 0) return { used: 0, allowed: 0, over: false };
+  const eps = 1e-4;
+  const allowed = Math.floor(annualCapN / ratePerAppN + eps);
+  const used = Math.min(allowed, Math.max(0, Math.ceil(appliedN / ratePerAppN - eps)));
+  return { used, allowed, over: appliedN > annualCapN + eps };
+}

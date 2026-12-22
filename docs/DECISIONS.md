@@ -13,6 +13,9 @@ Recorded during initial build to document assumptions, trade-offs, and items for
 - **WHC lookup (stretch 8a):** Default `WHC = 1.2 in` (loam, 6-inch turf root zone). In Live mode, `lib/ssurgo.ts` queries USDA NRCS Soil Data Access (`aws025wta`, available water storage 0–25 cm in cm) and scales to a 6-inch (15.24 cm) root zone, clamped to `[0.5, 2.5]` in. Falls back to `1.2 in` on timeout (>3.5s) or missing data.
 - **Top-2-inch saturation:** Flagged when root-zone storage $\ge 90\%$ of WHC, OR when recent 24–48h rainfall is heavy ($\ge 0.5\text{ in}$ in 24h or $\ge 0.75\text{ in}$ in 48h) while storage $\ge 80\%$ of WHC.
 
+- **Irrigation need:** The weather deficit is reduced by water already stored above 50% of WHC (FAO-56 allowed depletion), and is always 0 when the top 2 inches are saturated (`calcIrrigationNeed`).
+- **Dates past the 7-day forecast:** No weather is used. Law, active months and the N cap are checked; soil and rain report `Later`, and the verdict is "Plan for …".
+
 ## 3. Fertilizer Rules & Coupling Decision
 - **State rules (`data/state-rules.json`):** Verified rules active for the Long Island Sound / Tri-State region:
   - **NY** (ECL § 17-2103): Dec 1–Apr 1 legal ban, Nov 1 advised stop, 0% P default, `0.6 lb N/1,000 ft²` per feeding, `1.8 lb N/yr`, 20 ft water buffer.
@@ -33,4 +36,6 @@ Recorded during initial build to document assumptions, trade-offs, and items for
 ## 5. UI & Demo Modes
 - **Live + Seasonal Scenarios:** Because NY bans lawn fertilizer Dec 1–Apr 1, the header includes both **Live** (by ZIP, default `11743` Huntington, NY) and the 4 seasonal presets from `design.html` (`Dec 20`, `Apr 15`, `May 12`, `Sep 8`) so the team can demo every coupling-rule state year-round.
 - **Lawn / Container toggle:** Exposes both standard lawn units (`min`, `gal`, `lb`) and container units (`mL`, `g`) from `lib/calc.ts`.
-- **Application tracker (stretch 8c):** Logged feedings persist in browser `localStorage` (`lawnbalance.applications.v1`) and automatically sum into the current calendar year's `appliedAnnualN` in Live mode.
+- **State follows location:** The state is derived from the ZIP or mapped yard, never picked by hand. Unlisted states use the pending `OT` rule.
+- **One set of yards:** Yards on the map are the planning zones; the form and tiles show the selected yard. Auto-measured areas are marked as estimates until the outline or area is edited.
+- **Application tracker (stretch 8c):** Feedings are logged per yard and count toward the year of the date being planned. Logged feedings persist in browser `localStorage` (`lawnbalance.applications.v1`) and sum into `appliedAnnualN` in Live mode.
