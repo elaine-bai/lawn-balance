@@ -658,11 +658,9 @@ export default function LawnMapCard({
       )}
 
       {/* Compact zoomed-in house map widget (expandable for tracing) */}
-      <div className="relative w-full">
-        <div
-          ref={mapContainerRef}
-          className={`w-full bg-[#DCE5E3] ${expanded ? "h-[420px]" : "h-[210px]"}`}
-        />
+      <div className={`relative w-full ${expanded ? "h-[420px]" : "h-[210px]"}`}>
+        {/* Keep this className constant: Leaflet adds its own classes here, and React would wipe them */}
+        <div ref={mapContainerRef} className="h-full w-full bg-[#DCE5E3]" />
 
         {/* Floating layer switcher in top-right corner of map */}
         <div className="absolute right-2.5 top-2.5 z-[500] flex items-center gap-0.5 rounded-full border border-white/60 bg-white/95 p-0.5 text-[11px] font-semibold shadow-sm">
