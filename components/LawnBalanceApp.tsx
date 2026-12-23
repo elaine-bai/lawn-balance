@@ -737,7 +737,9 @@ export default function LawnBalanceApp() {
                     ? "Loading…"
                     : beyondForecast
                       ? "no forecast yet"
-                      : `${data.soil.projectedPct}% after rain`}
+                      : exceedsWhc
+                        ? "Overflows after rain"
+                        : `${data.soil.projectedPct}% after rain`}
                 </span>
               </div>
             </button>
