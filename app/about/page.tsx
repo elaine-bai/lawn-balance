@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-const PROMO_VIDEO_URL = process.env.NEXT_PUBLIC_PROMO_VIDEO_URL ?? "";
+const PROMO_VIDEO_URL = process.env.NEXT_PUBLIC_PROMO_VIDEO_URL || "/video/promo.mp4";
 
 export default function AboutPage() {
   const isEmbed =
@@ -66,84 +66,36 @@ export default function AboutPage() {
               Keep nitrogen in your grass, not the Sound.
             </h1>
             <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[#157A41]">
-              45s overview
+              57s overview
             </span>
           </div>
 
           <div className="relative overflow-hidden rounded-2xl bg-[#0F2A33]">
-            {PROMO_VIDEO_URL ? (
-              isEmbed ? (
-                <iframe
-                  src={PROMO_VIDEO_URL}
-                  title="LawnBALANCE overview video"
-                  className="aspect-video w-full border-0"
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                  allowFullScreen
-                />
-              ) : (
-                <video
-                  src={PROMO_VIDEO_URL}
-                  poster="/video/promo-thumb.jpg"
-                  controls
-                  playsInline
-                  className="aspect-video w-full bg-black"
-                />
-              )
+            {isEmbed ? (
+              <iframe
+                src={PROMO_VIDEO_URL}
+                title="LawnBALANCE overview video"
+                className="aspect-video w-full border-0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
             ) : (
-              <div className="relative aspect-video w-full overflow-hidden">
-                <img
-                  src="/icons/grass/cool.jpg"
-                  alt="Sunlit green lawn background"
-                  className="h-full w-full scale-105 object-cover brightness-90"
+              <video
+                src={PROMO_VIDEO_URL}
+                poster="/video/promo-poster.jpg"
+                preload="none"
+                controls
+                playsInline
+                aria-label="LawnBALANCE overview video"
+                className="block aspect-video w-full bg-black"
+              >
+                <track
+                  kind="captions"
+                  src="/video/promo.en.vtt"
+                  srcLang="en"
+                  label="English"
                 />
-                <div className="absolute inset-0 bg-gradient-to-r from-[#0F2A33]/85 via-[#0F2A33]/55 to-[#157A41]/40" />
-
-                <div className="absolute inset-0 flex items-center justify-between gap-6 px-6 sm:px-12">
-                  <div className="flex items-center gap-4 sm:gap-5">
-                    <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-white/95 shadow-2xl ring-4 ring-white/25 sm:h-20 sm:w-20">
-                      <svg width="36" height="36" viewBox="0 0 32 32" aria-hidden="true">
-                        <circle cx="16" cy="16" r="15" fill="none" stroke="#157A41" strokeWidth="2" />
-                        <path
-                          d="M8 22c4-1 6-5 8-12 2 7 4 11 8 12"
-                          fill="none"
-                          stroke="#157A41"
-                          strokeWidth="2.2"
-                          strokeLinecap="round"
-                        />
-                        <path
-                          d="M8 22h16"
-                          stroke="#1677C9"
-                          strokeWidth="2.2"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                    </div>
-                    <div className="flex flex-col gap-1 text-white">
-                      <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#8FD8AC]">
-                        45-Second Demo
-                      </span>
-                      <span className="font-[family-name:var(--font-sora)] text-xl font-bold leading-tight sm:text-3xl">
-                        LawnBALANCE
-                      </span>
-                      <span className="text-xs text-white/85 sm:text-sm">
-                        Smarter watering &amp; feeding · Long Island Sound &amp; beyond
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-full bg-white/95 text-[#157A41] shadow-xl ring-4 ring-white/30 sm:h-20 sm:w-20">
-                    <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M8 5v14l11-7z" fill="currentColor" />
-                    </svg>
-                  </div>
-                </div>
-
-                <div className="absolute bottom-3.5 right-4">
-                  <span className="rounded-full bg-black/55 px-2.5 py-1 text-xs font-semibold text-white">
-                    0:45 · Coming soon
-                  </span>
-                </div>
-              </div>
+              </video>
             )}
           </div>
         </section>

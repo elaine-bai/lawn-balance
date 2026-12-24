@@ -38,7 +38,7 @@ npm run build     # Production build (or double-click prod.bat)
 
 ### Optional Environment Variables
 - `DATABASE_URL` — Postgres / Supabase URL for persistent timestamped query logs (auto-creates `query_logs`).
-- `NEXT_PUBLIC_PROMO_VIDEO_URL` — MP4 path (`/video/promo.mp4`) or YouTube/Vimeo embed URL for `/about`.
+- `NEXT_PUBLIC_PROMO_VIDEO_URL` — optional replacement for the `/about` video (default `/video/promo.mp4`); an MP4 path or YouTube/Vimeo embed URL.
 
 ---
 
