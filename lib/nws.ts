@@ -1,3 +1,5 @@
+import { fetchFreshJson } from "./fresh-cache";
+
 export interface NwsForecastSummary {
   office: string;
   periodName: string;
@@ -43,14 +45,7 @@ export async function fetchNwsForecast(
     const forecastUrl = pointsJson.properties?.forecast;
     if (!forecastUrl) return null;
 
-    const forecastRes = await fetch(forecastUrl, {
-      headers: NWS_HEADERS,
-      signal: AbortSignal.timeout(3500),
-      next: { revalidate: 1800 },
-    });
-    if (!forecastRes.ok) return null;
-
-    const forecastJson = (await forecastRes.json()) as {
+    const forecastJson = await fetchFreshJson<{
       properties?: {
         periods?: Array<{
           name?: string;
@@ -59,9 +54,13 @@ export async function fetchNwsForecast(
           probabilityOfPrecipitation?: { value?: number | null };
         }>;
       };
-    };
+    }>(forecastUrl, {
+      headers: NWS_HEADERS,
+      timeoutMs: 3500,
+      maxAgeMs: 30 * 60 * 1000,
+    });
 
-    const first = forecastJson.properties?.periods?.[0];
+    const first = forecastJson?.properties?.periods?.[0];
     if (!first) return null;
 
     return {

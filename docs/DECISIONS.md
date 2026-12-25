@@ -4,6 +4,7 @@ Recorded during initial build to document assumptions, trade-offs, and items for
 
 ## 1. Weather & Evapotranspiration
 - **Primary source:** Open-Meteo (`et0_fao_evapotranspiration`, `precipitation_sum`, `temperature_2m_mean`) for past 7 days + next 7 days, because a single unauthenticated endpoint provides both historical rain and FAO-56 reference evapotranspiration (`ETo`).
+- **Freshness:** Forecasts are kept in memory for 30 minutes (`lib/fresh-cache.ts`) and dropped when they expire or the lawn's local date changes, so an expired forecast is never shown as today's.
 - **Unit safety:** Open-Meteo returns `et0_fao_evapotranspiration` in `mm` even when `precipitation_unit=inch`. `lib/weather.ts` inspects `daily_units` and converts `mm -> in` (`÷ 25.4`).
 - **Effective rainfall ($P_e$):** Weekly effective rainfall is estimated as $\sum \min(P_i, 1.5\text{ in}) \times 0.8$ to discount storm runoff/deep percolation.
 - **NWS alongside Open-Meteo (stretch 8b):** `lib/nws.ts` queries `api.weather.gov` in parallel during Live mode to display the official NWS short forecast and precipitation probability alongside Open-Meteo's quantitative daily rainfall. If NWS is slow or unavailable, the request still succeeds cleanly.
