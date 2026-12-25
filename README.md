@@ -30,7 +30,7 @@ npm run dev       # or double-click dev.bat on Windows
 ```
 
 ```bash
-npm test          # 30 Vitest unit tests
+npm test          # Vitest unit tests
 npm run build     # Production build (or double-click prod.bat)
 ```
 

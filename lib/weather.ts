@@ -1,3 +1,5 @@
+import { fetchFreshJson } from "./fresh-cache";
+
 export interface GeoLocation {
   zip: string;
   lat: number;
@@ -38,6 +40,30 @@ const KNOWN_ZIPS: Record<string, Omit<GeoLocation, "source">> = {
 };
 
 const MM_PER_INCH = 25.4;
+const PAST_DAYS = 7;
+
+interface OpenMeteoResponse {
+  utc_offset_seconds?: number;
+  daily_units?: {
+    et0_fao_evapotranspiration?: string;
+    precipitation_sum?: string;
+  };
+  daily?: {
+    time?: string[];
+    et0_fao_evapotranspiration?: Array<number | null>;
+    precipitation_sum?: Array<number | null>;
+    temperature_2m_mean?: Array<number | null>;
+  };
+  hourly?: {
+    time?: string[];
+    soil_temperature_6cm?: Array<number | null>;
+  };
+}
+
+/** Calendar date (YYYY-MM-DD) right now at the given offset from UTC. */
+function localDateIso(utcOffsetSeconds: number): string {
+  return new Date(Date.now() + utcOffsetSeconds * 1000).toISOString().slice(0, 10);
+}
 
 function toInches(value: number, unit?: string): number {
   if (!Number.isFinite(value) || value < 0) return 0;
@@ -177,37 +203,23 @@ export async function fetchWeatherForLocation(location: GeoLocation): Promise<We
     "et0_fao_evapotranspiration,precipitation_sum,temperature_2m_mean"
   );
   url.searchParams.set("hourly", "soil_temperature_6cm");
-  url.searchParams.set("past_days", "7");
+  url.searchParams.set("past_days", String(PAST_DAYS));
   url.searchParams.set("forecast_days", "7");
   url.searchParams.set("precipitation_unit", "inch");
   url.searchParams.set("temperature_unit", "fahrenheit");
   url.searchParams.set("timezone", "auto");
 
   try {
-    const res = await fetch(url.toString(), {
-      signal: AbortSignal.timeout(7000),
-      next: { revalidate: 1800 },
+    const data = await fetchFreshJson<OpenMeteoResponse>(url.toString(), {
+      timeoutMs: 7000,
+      maxAgeMs: 30 * 60 * 1000,
+      // Also refetch once the lawn's local date moves past the saved "today"
+      isCurrent: (saved) =>
+        saved.daily?.time?.[PAST_DAYS] === localDateIso(saved.utc_offset_seconds ?? 0),
     });
-    if (!res.ok) {
+    if (!data) {
       return buildFallbackWeather(location);
     }
-
-    const data = (await res.json()) as {
-      daily_units?: {
-        et0_fao_evapotranspiration?: string;
-        precipitation_sum?: string;
-      };
-      daily?: {
-        time?: string[];
-        et0_fao_evapotranspiration?: Array<number | null>;
-        precipitation_sum?: Array<number | null>;
-        temperature_2m_mean?: Array<number | null>;
-      };
-      hourly?: {
-        time?: string[];
-        soil_temperature_6cm?: Array<number | null>;
-      };
-    };
 
     const times = data.daily?.time ?? [];
     const etos = data.daily?.et0_fao_evapotranspiration ?? [];
@@ -234,8 +246,8 @@ export async function fetchWeatherForLocation(location: GeoLocation): Promise<We
       soilTemp6cmF: soilTempByDay.get(date),
     }));
 
-    const pastDays = allDays.slice(0, 7);
-    const forecastDays = allDays.slice(7, 14);
+    const pastDays = allDays.slice(0, PAST_DAYS);
+    const forecastDays = allDays.slice(PAST_DAYS, PAST_DAYS + 7);
     const todayDate = forecastDays[0]?.date ?? new Date().toISOString().slice(0, 10);
 
     const recent5SoilTemps = pastDays
