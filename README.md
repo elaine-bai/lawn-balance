@@ -7,7 +7,8 @@
 ![LawnBALANCE Live Planner](docs/screenshots/planner-live.png)
 
 ### Watch the 57-second overview
-[![Play the LawnBALANCE overview video](docs/screenshots/video-thumbnail.jpg)](https://lawn-balance.vercel.app/video/promo.mp4)
+
+https://github.com/user-attachments/assets/a73e57a1-182a-476c-8cb7-98bca3e72c8f
 
 ---
 
