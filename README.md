@@ -6,6 +6,9 @@
 
 ![LawnBALANCE Live Planner](docs/screenshots/planner-live.png)
 
+### Watch the 57-second overview
+[![Play the LawnBALANCE overview video](docs/screenshots/video-thumbnail.jpg)](https://lawn-balance.vercel.app/video/promo.mp4)
+
 ---
 
 ## How It Works
